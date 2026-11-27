@@ -10,7 +10,7 @@ import tqdm
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from diffusion.asyn_ddim_with_logprob import asyn_ddim_step_with_logprob, latents_decode
-from finetuning.attention_masks import binarize_attention_maps, fuse_cross_attention_maps
+from finetuning.attention_masks import binarize_attention_maps, fuse_cross_attention_maps, optim_attention_masks
 from model.unet_2d_condition import unet_asyn_forward
 from .utils import (
     get_item_idx_list,
@@ -68,7 +68,14 @@ def cross_attention_maps(config, cross_masks, item_k_list, target_size=64):
         return None, None
 
     threshold_type = config.sample.get("attn_mask_threshold_type", "mean").lower()
-    if threshold_type == "robust":
+    ablation = config.sample.get("mask_ablation", None)
+    if ablation is not None:
+        from experiments.mask_ablation.mask_pipeline import build_attention_masks
+
+        raw_maps, binary_maps = build_attention_masks(cross_masks, ablation, config.mask_thr, target_size)
+    elif threshold_type == "optim":
+        raw_maps, binary_maps = optim_attention_masks(cross_masks, config.mask_thr, target_size)
+    elif threshold_type == "robust":
         raw_maps = fuse_cross_attention_maps(cross_masks, target_size=target_size)
         binary_maps = binarize_attention_maps(
             raw_maps,
@@ -102,7 +109,7 @@ def cross_attention_maps(config, cross_masks, item_k_list, target_size=64):
     else:
         raise ValueError(
             f"Unknown inference attention mask threshold type: {threshold_type!r}. "
-            "Expected 'mean' or 'robust'."
+            "Expected 'mean', 'robust' or 'optim'."
         )
 
     item_cnt = binary_maps.shape[1]
@@ -227,7 +234,8 @@ def save_attention_grid(config, img_save_dir, global_idx, prompt, item_labels, r
 
 
 def generate_asyn(config, accelerator, pipeline, idx, prompt_embeds1_combine, cross_mask=None, img_save_dir=None,
-                  prompt=None, *, generators=None):
+                  prompt=None, *, generators=None, fixed_object_mask=None, fixed_foreground_k=None,
+                  step_callback=None, return_details=False, save_images=True):
     global_idx = idx * config.sample.batch_size
     autocast = accelerator.autocast
     prompt_idx = idx // config.sample.num_batches_per_epoch
@@ -239,7 +247,13 @@ def generate_asyn(config, accelerator, pipeline, idx, prompt_embeds1_combine, cr
     item_token_groups = item_word_indices_to_token_groups(pipeline.tokenizer, prompt_text, item_idx_list)
     threshold_type = config.sample.get("attn_mask_threshold_type", "mean").lower()
     attention_layer_sizes = ROBUST_ATTENTION_LAYER_SIZES if threshold_type == "robust" else (16,)
-    save_attn_grids = bool(config.sample.get("save_attn_grids", False))
+    if config.sample.get("mask_ablation", None) is not None:
+        from experiments.mask_ablation.mask_pipeline import attention_layer_sizes as experiment_layer_sizes
+
+        if config.static_mask:
+            raise ValueError("Mask ablations support only dynamic masks (static_mask=0)")
+        attention_layer_sizes = experiment_layer_sizes(config.sample.mask_ablation)
+    save_attn_grids = save_images and bool(config.sample.get("save_attn_grids", False))
     attn_steps = attention_save_steps(config) if save_attn_grids else set()
     item_labels = item_word_labels(prompt_text, item_idx_list, item_token_groups) if save_attn_grids else []
     attn_records = [[] for _ in range(config.sample.batch_size)] if save_attn_grids else None
@@ -260,7 +274,20 @@ def generate_asyn(config, accelerator, pipeline, idx, prompt_embeds1_combine, cr
     )
 
     item_cnt = len(item_idx_list)
-    if not config.static_mask:
+    fixed_mask = fixed_object_mask is not None
+    schedule_k = item_k_list
+    if fixed_mask:
+        if config.static_mask or config.sample.get("mask_ablation", None) is not None:
+            raise ValueError("fixed_object_mask cannot be combined with static_mask or mask_ablation")
+        mask = torch.as_tensor(fixed_object_mask, device=accelerator.device, dtype=torch.float32)
+        if mask.shape != (config.sample.batch_size, 64, 64) or not torch.all((mask == 0) | (mask == 1)):
+            raise ValueError("fixed_object_mask must be binary with shape (batch_size, 64, 64); 1=foreground")
+        if fixed_foreground_k is None or not 0 <= fixed_foreground_k <= 1:
+            raise ValueError("fixed_foreground_k must be in [0, 1]")
+        cross_mask = mask[:, None]
+        schedule_k = [fixed_foreground_k]
+        item_cnt = 1
+    elif not config.static_mask:
         cross_mask = torch.zeros(config.sample.batch_size, item_cnt, 64, 64, dtype=torch.float32,
                                  device=accelerator.device)
         cross_mask[:, np.array(item_idx_list).argmax()] = 1
@@ -273,7 +300,7 @@ def generate_asyn(config, accelerator, pipeline, idx, prompt_embeds1_combine, cr
     for j in range(item_cnt):
         state_prev_t_binary.append(
             cross_mask[:, j] * func_prev_binary(config, pipeline,
-                                                state_t, config.sample.num_steps, k=item_k_list[j]))
+                                                state_t, config.sample.num_steps, k=schedule_k[j]))
     state_prev_t_binary = torch.stack(state_prev_t_binary, dim=1).sum(dim=1)
     max_timestep = pipeline.scheduler.config.num_train_timesteps - 1
     state_t = (bg_mask * state_prev_t_linear + state_prev_t_binary).clamp(0, max_timestep)
@@ -307,7 +334,7 @@ def generate_asyn(config, accelerator, pipeline, idx, prompt_embeds1_combine, cr
                     state_prev_t_binary.append(
                         cross_mask[:, j] * func_prev_binary(config, pipeline,
                                                             state_t, config.sample.num_steps - i - 1,
-                                                            k=item_k_list[j]))
+                                                            k=schedule_k[j]))
                 state_prev_t_binary = torch.stack(state_prev_t_binary, dim=1).sum(dim=1)
                 state_prev_t = (bg_mask * state_prev_t_linear + state_prev_t_binary).clamp(0, max_timestep)
 
@@ -340,6 +367,13 @@ def generate_asyn(config, accelerator, pipeline, idx, prompt_embeds1_combine, cr
                                                                         **extra_step_kwargs)
                 latents_t = latents_t_1
 
+                if step_callback is not None:
+                    step_callback({
+                        "step": i, "latents": latents_t, "predicted_clean": latents_0,
+                        "raw_maps": raw_maps, "attention_masks": final_masks,
+                        "used_masks": cross_mask, "state_t": state_t, "state_prev_t": state_prev_t,
+                    })
+
                 if save_attn_grids and i in attn_steps and raw_maps is not None:
                     decoded_step_images = latents_decode(
                         pipeline,
@@ -355,23 +389,31 @@ def generate_asyn(config, accelerator, pipeline, idx, prompt_embeds1_combine, cr
                             "final_masks": final_masks[j].cpu(),
                         })
 
-                if not config.static_mask:
+                if not config.static_mask and not fixed_mask:
                     cross_mask = final_masks
 
                 state_t = state_prev_t
 
+    if not save_images and not return_details:
+        return
+
     images = latents_decode(pipeline, latents_t, accelerator.device, prompt_embeds1_combine.dtype).cpu().detach()
 
-    os.makedirs(img_save_dir, exist_ok=True)
-    for j, image in enumerate(images):
-        pil = tensor_image_to_pil(image)
-        pil.save(os.path.join(img_save_dir, f"{(j + global_idx):05}_AsynDM.png"))
-        if save_attn_grids:
-            save_attention_grid(
-                config,
-                img_save_dir,
-                j + global_idx,
-                prompt_text,
-                item_labels,
-                attn_records[j],
-            )
+    if save_images:
+        os.makedirs(img_save_dir, exist_ok=True)
+        for j, image in enumerate(images):
+            pil = tensor_image_to_pil(image)
+            pil.save(os.path.join(img_save_dir, f"{(j + global_idx):05}_AsynDM.png"))
+            if save_attn_grids:
+                save_attention_grid(
+                    config,
+                    img_save_dir,
+                    j + global_idx,
+                    prompt_text,
+                    item_labels,
+                    attn_records[j],
+                )
+
+    if return_details:
+        return {"images": images, "last_attention_masks": final_masks.detach().cpu(),
+                "initial_noise": noise_latents1.detach().cpu()}

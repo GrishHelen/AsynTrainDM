@@ -106,7 +106,7 @@ def get_default_config():
     sample.attn_grid_every = 5
     sample.attn_grid_cell_size = 192
     sample.attn_grid_dir = "attn_grids"
-    sample.attn_mask_threshold_type = "mean"  # mean / robust
+    sample.attn_mask_threshold_type = "mean"  # mean / robust / optim
 
     ###### Fine-tuning ######
     config.finetune = finetune = ml_collections.ConfigDict()
@@ -126,8 +126,8 @@ def get_default_config():
     finetune.use_ltg = False
     finetune.mask_source = "dataset"  # dataset / attention
     finetune.item_idx_file = ""
-    finetune.attn_mask_threshold_type = "robust"  # mean / robust
-    # Kept for compatibility with existing configs; attention-mask training now fuses 16x16 and 32x32 maps.
+    finetune.attn_mask_threshold_type = "robust"  # mean / robust / optim
+    # Compatibility option: mean/robust fuse 16x16 and 32x32; optim uses only 16x16.
     finetune.attn_mask_used_layer_size = 16
     finetune.type = FinetuneType.Asyn
     finetune.item_k = 0.7
@@ -211,7 +211,7 @@ def get_config():
     parser.add_argument("--attn_grid_cell_size", type=int, default=192)
     parser.add_argument(
         "--sample_attn_mask_threshold_type",
-        choices=["mean", "robust"],
+        choices=["mean", "robust", "optim"],
         default="mean",
     )
 
@@ -234,7 +234,7 @@ def get_config():
     parser.add_argument(
         "--finetune_attn_mask_threshold_type",
         "--attn_mask_threshold_type",
-        choices=["mean", "robust"],
+        choices=["mean", "robust", "optim"],
         default="mean",
     )
     parser.add_argument("--finetune_attn_mask_used_layer_size", "--attn_mask_used_layer_size", type=int, default=16)

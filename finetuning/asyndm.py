@@ -55,7 +55,8 @@ def compute_state_t(config, accelerator, pipeline, cross_mask, step, epoch):
                                            k=config.finetune.item_k,
                                            x_scaling=pipeline.scheduler.config.num_train_timesteps,
                                            y_scaling=pipeline.scheduler.config.num_train_timesteps)
-    state_t = mix_schedules(state_prev_t_linear, state_prev_t_binary, bg_mask).round().long()
+    # Keep the trajectory continuous; quantizing each update changes later timesteps.
+    state_t = mix_schedules(state_prev_t_linear, state_prev_t_binary, bg_mask)
 
 
     for i in range(step):
@@ -65,10 +66,9 @@ def compute_state_t(config, accelerator, pipeline, cross_mask, step, epoch):
                                                 k=config.finetune.item_k,
                                                 x_scaling=pipeline.scheduler.config.num_train_timesteps,
                                                 y_scaling=pipeline.scheduler.config.num_train_timesteps)
-        state_t = mix_schedules(state_prev_t_linear, state_prev_t_binary, bg_mask).round().long()
+        state_t = mix_schedules(state_prev_t_linear, state_prev_t_binary, bg_mask)
 
-    state_t = torch.clamp(state_t, min=0, max=pipeline.scheduler.config.num_train_timesteps - 1)
-    return state_t
+    return state_t.round().clamp(0, pipeline.scheduler.config.num_train_timesteps - 1).long()
 
 
 def get_attention_item_file(config):

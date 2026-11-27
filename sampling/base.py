@@ -8,7 +8,7 @@ import tqdm
 from PIL import Image
 
 from diffusion.asyn_ddim_with_logprob import ddim_step_with_logprob, asyn_ddim_step_with_logprob, latents_decode
-from finetuning.attention_masks import binarize_attention_maps, fuse_cross_attention_maps
+from finetuning.attention_masks import binarize_attention_maps, fuse_cross_attention_maps, optim_attention_masks
 from model.unet_2d_condition import unet_asyn_forward
 from .utils import (
     get_item_idx_list,
@@ -41,7 +41,7 @@ def generate_dm(config, accelerator, pipeline, idx, prompt_embeds1_combine, img_
             g.manual_seed(config.seed + (idx % config.sample.num_batches_per_epoch) * config.sample.batch_size + i)
     noise_latents1 = pipeline.prepare_latents(
         config.sample.batch_size,
-        pipeline.unet.config.in_channels,  ## channels
+        pipeline.unet.config.in_channels,  ## channels 
         pipeline.unet.config.sample_size * pipeline.vae_scale_factor,  ## height
         pipeline.unet.config.sample_size * pipeline.vae_scale_factor,  ## width
         prompt_embeds1_combine.dtype,
@@ -101,7 +101,9 @@ def generate_dm(config, accelerator, pipeline, idx, prompt_embeds1_combine, img_
         size: torch.stack(maps, dim=0).mean(dim=0)
         for size, maps in cross_masks.items()
     }
-    if threshold_type == "robust":
+    if threshold_type == "optim":
+        _, cross_mask = optim_attention_masks(cross_masks, threshold_scale=config.mask_thr)
+    elif threshold_type == "robust":
         attention_maps = fuse_cross_attention_maps(cross_masks, target_size=64)
         cross_mask = binarize_attention_maps(
             attention_maps,
@@ -119,7 +121,7 @@ def generate_dm(config, accelerator, pipeline, idx, prompt_embeds1_combine, img_
     else:
         raise ValueError(
             f"Unknown inference attention mask threshold type: {threshold_type!r}. "
-            "Expected 'mean' or 'robust'."
+            "Expected 'mean', 'robust' or 'optim'."
         )
 
     item_cnt = cross_mask.shape[1]

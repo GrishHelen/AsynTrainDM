@@ -1,0 +1,25 @@
+{
+  "model_config": "/home/ergrishina_2/Diploma/results/coyo_30k asyn, lora32, bs2, lr2e-6, accum75, ep5/config.json",
+  "checkpoint": "/home/ergrishina_2/Diploma/results/coyo_30k asyn, lora32, bs2, lr2e-6, accum75, ep5/models_state_dict/model_5.pth",
+  "output_root": "/home/ergrishina_2/Diploma/results/mask_ablation",
+  "datasets": ["animal", "drawbench", "coyo_test"],
+  "samples_per_prompt": 4,
+  "seed": 1234,
+  "mask": {
+    "resize_before_threshold": true,
+    "multiscale": true,
+    "robust_threshold": true,
+    "hysteresis": false,
+    "local_filter": false,
+    "opening": false,
+    "closing": false
+  },
+  "inference": {
+    "save_attn_grids": false
+  },
+  "metrics": {
+    "clip_model": "/home/ergrishina_2/clip-vit-large-patch14/",
+    "qwen_model": "/home/ergrishina_2/Qwen2.5-VL-7B-Instruct/",
+    "device": "auto"
+  }
+}

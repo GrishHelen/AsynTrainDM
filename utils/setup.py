@@ -71,7 +71,7 @@ def prepare_accelerator(config, save_dir):
     return accelerator
 
 
-def prepare_pipeline(config, accelerator, finetuning=False):
+def prepare_pipeline(config, accelerator, finetuning=False, *, prepare_models=True):
     inference_dtype = torch.float32
     if accelerator.mixed_precision == "fp16":
         inference_dtype = torch.float16
@@ -141,9 +141,10 @@ def prepare_pipeline(config, accelerator, finetuning=False):
     pipeline.unet.to(accelerator.device, dtype=inference_dtype)
     # pipeline.unet.enable_gradient_checkpointing()
 
-    pipeline.vae = accelerator.prepare_model(pipeline.vae, evaluation_mode=True)
-    pipeline.text_encoder = accelerator.prepare_model(pipeline.text_encoder, evaluation_mode=True)
-    pipeline.unet = accelerator.prepare_model(pipeline.unet, evaluation_mode=not finetuning)
+    if prepare_models:
+        pipeline.vae = accelerator.prepare_model(pipeline.vae, evaluation_mode=True)
+        pipeline.text_encoder = accelerator.prepare_model(pipeline.text_encoder, evaluation_mode=True)
+        pipeline.unet = accelerator.prepare_model(pipeline.unet, evaluation_mode=not finetuning)
 
     return pipeline
 

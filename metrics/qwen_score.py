@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import re
 import sys
@@ -25,7 +26,9 @@ class QwenScoreEvaluator:
             device: str = "cuda",
             torch_dtype: Optional[torch.dtype] = None,
             max_new_tokens: int = 5,
-            model_id: Optional[str] = "Qwen/Qwen2.5-VL-7B-Instruct"
+            model_id: Optional[str] = "Qwen/Qwen2.5-VL-7B-Instruct",
+            max_gpu_memory_gib: Optional[float] = None,
+            max_cpu_memory_gib: float = 48,
     ):
         if model_id is None:
             model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
@@ -34,8 +37,24 @@ class QwenScoreEvaluator:
         self.torch_dtype = torch_dtype
 
         model_kwargs = {}
-        if self.device.startswith("cuda"):
-            model_kwargs["device_map"] = "auto"
+        for name, value in (("max_gpu_memory_gib", max_gpu_memory_gib), ("max_cpu_memory_gib", max_cpu_memory_gib)):
+            if name == "max_gpu_memory_gib" and value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be positive")
+        cpu_offload = max_gpu_memory_gib is not None and self.device.startswith("cuda")
+        if cpu_offload:
+            device_index = torch.device(self.device).index
+            if device_index is None:
+                device_index = torch.cuda.current_device()
+            self.torch_dtype = torch_dtype if torch_dtype is not None else torch.float32
+            # Restrict placement to this rank's GPU; other ranks own the other GPUs.
+            model_kwargs.update(
+                device_map="auto",
+                max_memory={device_index: int(max_gpu_memory_gib * 2 ** 30),
+                            "cpu": int(max_cpu_memory_gib * 2 ** 30)},
+                torch_dtype=self.torch_dtype,
+            )
 
         logger.info(
             "Loading model %s on %s with dtype %s...",
@@ -43,7 +62,9 @@ class QwenScoreEvaluator:
             self.device,
             self.torch_dtype,
         )
-        self.model = AutoModelForImageTextToText.from_pretrained(model_id, trust_remote_code=True).to(self.device)
+        self.model = AutoModelForImageTextToText.from_pretrained(model_id, trust_remote_code=True, **model_kwargs)
+        if not cpu_offload:
+            self.model = self.model.to(self.device)
         self.model.eval()
 
         self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)

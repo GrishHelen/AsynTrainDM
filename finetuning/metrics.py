@@ -12,7 +12,7 @@ from diffusers import DDIMScheduler
 from metrics.compute_metrics import evaluate_prompt_samples, load_images_from_path
 from metrics.gen_images import (
     configure_prompt_set, generate_metric_images, get_dataset_items, get_dataset_prompts,
-    get_samples_per_prompt, resolve_dataset_type,
+    get_samples_per_prompt, resolve_dataset_type, dataset_image_folder_name
 )
 
 
@@ -95,13 +95,18 @@ def make_metric_evaluator(metric, logging_config, device):
         )
     from metrics.qwen_score import QwenScoreEvaluator
 
-    return QwenScoreEvaluator(device=device, model_id=logging_config.get("metrics_qwen_model", None))
+    return QwenScoreEvaluator(
+        device=device, model_id=logging_config.get("metrics_qwen_model", None),
+        max_gpu_memory_gib=logging_config.get("metrics_qwen_max_gpu_memory_gib", None),
+        max_cpu_memory_gib=logging_config.get("metrics_qwen_max_cpu_memory_gib", 48),
+    )
 
 
 def save_metric_record(path, record):
     records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    key = (record["epoch"], record["dataset"], record["sampler"])
-    records = [row for row in records if (row["epoch"], row["dataset"], row["sampler"]) != key]
+    fields = ("epoch", "dataset", "sampler", "images_dir")
+    key = tuple(record.get(field) for field in fields)
+    records = [row for row in records if tuple(row.get(field) for field in fields) != key]
     records.append(record)
     staging = path.with_suffix(".json.tmp")
     staging.write_text(json.dumps(records, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
@@ -122,6 +127,7 @@ def evaluate_epoch_metrics(config, accelerator, pipeline, save_dir, epoch):
         save_dir = Path(save_dir)
         metrics_path = save_dir / "metrics.json"
         eval_config = copy.deepcopy(config)
+        mask_type = eval_config.sample.get("attn_mask_threshold_type", "mean").lower()
         samplers = ["AsynDM"]
         if eval_config.generate_dm:
             samplers.insert(0, "DM")
@@ -137,9 +143,10 @@ def evaluate_epoch_metrics(config, accelerator, pipeline, save_dir, epoch):
             with accelerator.autocast(), torch.no_grad():
                 for dataset in datasets:
                     configure_prompt_set(eval_config, dataset)
-                    image_dir = save_dir / "eval_images" / f"epoch_{epoch_number}" / dataset
+                    folder = dataset_image_folder_name(dataset, mask_type)
+                    image_dir = save_dir / "eval_images" / f"epoch_{epoch_number}" / folder
                     image_dir.mkdir(parents=True, exist_ok=True)
-                    print(f"[Metrics] Epoch {epoch_number}: generating {dataset}", flush=True)
+                    print(f"[Metrics] Epoch {epoch_number}: generating {folder}", flush=True)
                     generate_metric_images(eval_config, accelerator, pipeline, img_save_dir=str(image_dir),
                                            samples_per_prompt=samples_per_prompt)
                     jobs.append((dataset, image_dir, list(eval_config.prompt)))
@@ -163,6 +170,7 @@ def evaluate_epoch_metrics(config, accelerator, pipeline, save_dir, epoch):
                                         "epoch": epoch_number,
                                         "dataset": dataset,
                                         "sampler": sampler,
+                                        "attn_mask_threshold_type": mask_type,
                                         "num_images": len(images),
                                         "num_prompts": len(prompts),
                                         "samples_per_prompt": samples_per_prompt,

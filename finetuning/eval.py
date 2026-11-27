@@ -1,15 +1,22 @@
 from functools import partial
+from pathlib import Path
 
 import torch
 import tqdm
 from diffusers import DDIMScheduler
 
 from sampling.all import sample_all
+from metrics.gen_images import dataset_image_folder_name
 
 tqdm = partial(tqdm.tqdm, dynamic_ncols=True)
 
 
 def val_epoch(config, accelerator, pipeline, images_save_dir):
+    prompt_file = config.get("prompt_file", "")
+    dataset = Path(prompt_file).stem if prompt_file else "custom"
+    folder = dataset_image_folder_name(dataset, config.sample.get("attn_mask_threshold_type", "mean"))
+    # Previews and metric generations have different sample indexing and must not share files.
+    images_save_dir = str(Path(images_save_dir) / "previews" / folder)
     autocast = accelerator.autocast
     pipeline.unet.eval()
     with autocast():

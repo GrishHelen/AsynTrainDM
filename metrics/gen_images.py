@@ -55,7 +55,7 @@ def get_available_datasets() -> Dict[str, str]:
 
 def resolve_dataset_type(dataset_type: str) -> str:
     dataset_type = dataset_type.split(",", maxsplit=1)[0].strip()
-    dataset_type = re.sub(r"_robust$", "", dataset_type, flags=re.IGNORECASE)
+    dataset_type = re.sub(r"_(robust|optim)$", "", dataset_type, flags=re.IGNORECASE)
     dataset_map = get_available_datasets()
     resolved_dataset_type = dataset_map.get(dataset_type.lower())
     if resolved_dataset_type is None:
@@ -64,6 +64,13 @@ def resolve_dataset_type(dataset_type: str) -> str:
             f"Unknown dataset '{dataset_type}'. Available datasets: {available_datasets}"
         )
     return resolved_dataset_type
+
+
+def dataset_image_folder_name(dataset: str, threshold_type: str = "mean") -> str:
+    threshold_type = threshold_type.lower()
+    if threshold_type not in {"mean", "robust", "optim"}:
+        raise ValueError(f"Unknown attention mask threshold type: {threshold_type!r}")
+    return dataset if threshold_type == "mean" else f"{dataset}_{threshold_type}"
 
 
 def get_dataset_prompts(dataset_type: str) -> List[str]:
@@ -158,10 +165,10 @@ def apply_attention_grid_options(
 
     if attn_mask_threshold_type is not None:
         attn_mask_threshold_type = attn_mask_threshold_type.lower()
-        if attn_mask_threshold_type not in {"mean", "robust"}:
+        if attn_mask_threshold_type not in {"mean", "robust", "optim"}:
             raise ValueError(
                 f"Unknown attention mask threshold type: {attn_mask_threshold_type!r}. "
-                "Expected 'mean' or 'robust'."
+                "Expected 'mean', 'robust' or 'optim'."
             )
         config.sample.attn_mask_threshold_type = attn_mask_threshold_type
     elif 'attn_mask_threshold_type' not in config.sample:
@@ -183,12 +190,14 @@ def get_samples_per_prompt(config, override=None):
 
 
 @torch.no_grad()
-def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_per_prompt=None):
+def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_per_prompt=None, rng_mode="legacy"):
     from sampling.base import generate_dm, generate_dm_concave
     from sampling.asyn import generate_asyn
     from utils.sampling import encode_prompts_list, prepare_encoded_prompts
     from utils.utils import seed_everything
 
+    if rng_mode not in {"stream", "legacy"}:
+        raise ValueError(f"Unknown rng_mode: {rng_mode!r}. Expected 'stream' or 'legacy'.")
     count = get_samples_per_prompt(config, samples_per_prompt)
     prompts = list(config.prompt)
     if not prompts:
@@ -212,22 +221,35 @@ def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_
         samplers.append("dm_concave")
     output_dir = Path(img_save_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = output_dir / "generation.json"
     manifest = {
         "prompts": prompts, "samples_per_prompt": count, "seed": config.seed,
         "order": "round_major", "samplers": samplers, "complete": False,
+        "rng_mode": rng_mode,
+        "round_seeds": [config.seed + i for i in range(count)] if rng_mode == "legacy" else None,
+        "attn_mask_threshold_type": config.sample.get("attn_mask_threshold_type", "mean"),
+        "sampling": {key: config.sample.get(key) for key in
+                     ("num_steps", "eta", "cfg", "guidance_scale", "item_k", "finetuned_model")},
+        "item_idx": list(config.item_idx), "item_k": list(config.item_k),
     }
-    manifest_path = output_dir / "generation.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     pipeline.unet.eval()
     seed_everything(config.seed)
-    # Separate streams give samplers the same starting noise without reseeding per image.
+    # Each sampler owns its generator; legacy resets them before every prompt.
     generators = {method: [torch.Generator(device=accelerator.device).manual_seed(config.seed)]
                   for method in ("DM", "dm_concave", "AsynDM")}
     negative_embeds = encode_prompts_list(pipeline, accelerator.device, [""])
     for idx, prompt in enumerate(tqdm(
             eval_config.prompt, desc="Metric images", disable=not accelerator.is_local_main_process,
     )):
+        if rng_mode == "legacy":
+            # The first round reproduces the old per-prompt reset. Extra rounds
+            # use new seeds instead of generating duplicate images.
+            image_seed = config.seed + idx // len(prompts)
+            seed_everything(image_seed)
+            for sampler_generators in generators.values():
+                sampler_generators[0].manual_seed(image_seed)
         prompt_embeds = prepare_encoded_prompts(eval_config, accelerator, pipeline, prompt, negative_embeds)
         cross_mask = None
         if eval_config.generate_dm or eval_config.static_mask:
@@ -254,7 +276,11 @@ def generate_images(
         attn_mask_threshold_type=None,
         asyn_k=None,
         samples_per_prompt=None,
+        rng_mode="legacy",
+        output_dir: Optional[str] = None,
 ):
+    if rng_mode not in {"stream", "legacy"}:
+        raise ValueError(f"Unknown rng_mode: {rng_mode!r}. Expected 'stream' or 'legacy'.")
     config_path = resolve_config_path(config_path)
     dataset_type = resolve_dataset_type(dataset_type)
     exp_dir = os.path.dirname(config_path)
@@ -278,17 +304,17 @@ def generate_images(
         config.sample.item_k = asyn_k
 
     effective_threshold_type = config.sample.get("attn_mask_threshold_type", "mean").lower()
-    output_dataset_name = dataset_type
-    if effective_threshold_type == "robust":
-        output_dataset_name = f"{output_dataset_name}_robust"
+    output_dataset_name = dataset_image_folder_name(dataset_type, effective_threshold_type)
 
     effective_item_k = config.sample.get("item_k", None)
     if effective_item_k is None:
         output_dir_name = output_dataset_name
     else:
         output_dir_name = f"{output_dataset_name}, k={float(effective_item_k):g}"
-    save_dir = os.path.join(exp_dir, output_dir_name)
+    output_root = exp_dir if output_dir is None else os.path.expanduser(output_dir)
+    save_dir = os.path.join(output_root, output_dir_name)
     print(f'Generate {output_dir_name}, experiment: {exp_name}')
+    print(f'Output directory: {save_dir}')
 
     from utils.setup import prepare_accelerator, prepare_pipeline
 
@@ -300,7 +326,8 @@ def generate_images(
     if config.allow_tf32 and torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
 
-    generate_metric_images(config, accelerator, pipeline, save_dir, samples_per_prompt=samples_per_prompt)
+    generate_metric_images(config, accelerator, pipeline, save_dir,
+                           samples_per_prompt=samples_per_prompt, rng_mode=rng_mode)
 
 
 def main():
@@ -308,6 +335,9 @@ def main():
     parser = argparse.ArgumentParser(description="Generate images for prompts from config/prompt")
     parser.add_argument("--config_path", type=str, required=True,
                         help="Path to experiment config.json or to an experiment directory containing config.json")
+    parser.add_argument("--output_dir", type=str, default=None,
+                        help="Root directory for generated dataset folders (including mask/k suffixes). "
+                             "Defaults to the config.json directory; relative paths use the current working directory.")
     parser.add_argument("--dataset_type", "--dataset", "--prompt_set", dest="dataset_type", type=str, required=True,
                         help=f"Dataset name from config/prompt. Available datasets: {available_datasets}",
                         )
@@ -318,12 +348,15 @@ def main():
     parser.add_argument("--attn_grid_every", "--cross_attention_grid_every", type=int, default=5)
     parser.add_argument("--attn_grid_cell_size", type=int, default=192)
     parser.add_argument("--mask_thr", type=float, default=1.0)
-    parser.add_argument("--attn_mask_threshold_type", choices=["mean", "robust"], default="mean",
+    parser.add_argument("--attn_mask_threshold_type", choices=["mean", "robust", "optim"], default="mean",
                         help="Cross-attention mask construction used by AsynDM inference")
     parser.add_argument("--asyn_k", type=float, default=None,
                         help="Override item_k for all objects during AsynDM inference (0=linear, 1=quadratic)")
     parser.add_argument("--metrics_samples_per_prompt", "--samples_per_prompt", dest="samples_per_prompt",
                         type=int, default=None, help="Images per prompt for metrics (config value or 1)")
+    parser.add_argument("--rng_mode", choices=["stream", "legacy"], default="legacy",
+                        help="legacy (default): reset each prompt to seed + round index; stream: continuous RNG. "
+                             "Both modes overwrite images in the selected dataset folder.")
     args = parser.parse_args()
     generate_images(
         args.config_path,
@@ -336,6 +369,8 @@ def main():
         attn_mask_threshold_type=args.attn_mask_threshold_type,
         asyn_k=args.asyn_k,
         samples_per_prompt=args.samples_per_prompt,
+        rng_mode=args.rng_mode,
+        output_dir=args.output_dir,
     )
 
 

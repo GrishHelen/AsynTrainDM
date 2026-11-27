@@ -71,15 +71,16 @@ def _remove_small_islands(mask):
     return F.max_pool2d(eroded, kernel_size=3, stride=1, padding=1)
 
 
-def postprocess_attention_masks(mask):
+def postprocess_attention_masks(mask, *, morphology=True):
     mask = mask.float()
 
     # Hysteresis already suppresses most background. Remove only isolated one- or
     # two-pixel speckles so that genuinely small objects are not discarded.
     local_support = F.avg_pool2d(mask, kernel_size=3, stride=1, padding=1) * 9.0
     mask = mask * (local_support >= 3.0).to(mask.dtype)
-    mask = _remove_small_islands(mask)
-    mask = _close_small_holes(mask)
+    if morphology:
+        mask = _remove_small_islands(mask)
+        mask = _close_small_holes(mask)
     return (mask >= 0.5).to(mask.dtype)
 
 
@@ -88,7 +89,7 @@ def binarize_attention_maps(attention_maps, threshold_type="robust", threshold_s
     if threshold_type == "mean":
         threshold = float(threshold_scale) * attention_maps.mean(dim=(-2, -1), keepdim=True)
         binary_maps = (attention_maps >= threshold).to(attention_maps.dtype)
-    elif threshold_type == "robust":
+    elif threshold_type in ("robust", "optim"):
         flat_maps = attention_maps.flatten(start_dim=-2)
         median = flat_maps.median(dim=-1, keepdim=True).values
         deviations = (flat_maps - median).abs()
@@ -113,10 +114,24 @@ def binarize_attention_maps(attention_maps, threshold_type="robust", threshold_s
     else:
         raise ValueError(
             f"Unknown attention mask threshold type: {threshold_type!r}. "
-            "Expected 'mean' or 'robust'."
+            "Expected 'mean', 'robust' or 'optim'."
         )
 
-    return postprocess_attention_masks(binary_maps)
+    return postprocess_attention_masks(binary_maps, morphology=threshold_type != "optim")
+
+
+def optim_attention_masks(cross_masks, threshold_scale=1.0, target_size=64):
+    # optim = resize + robust thresholds + hysteresis + local filter, using only 16x16 maps.
+    if isinstance(cross_masks, torch.Tensor):
+        cross_masks = {int(cross_masks.shape[1] ** 0.5): cross_masks}
+    if not isinstance(cross_masks, Mapping) or 16 not in cross_masks:
+        raise ValueError("optim requires cross-attention maps at size 16x16")
+    attention = _reshape_cross_attention(cross_masks[16])
+    if attention.shape[1] == 0:
+        empty = attention.new_zeros((attention.shape[0], 0, target_size, target_size))
+        return empty, empty
+    maps = fuse_cross_attention_maps({16: cross_masks[16]}, target_size=target_size)
+    return maps, binarize_attention_maps(maps, threshold_type="optim", threshold_scale=threshold_scale)
 
 
 def cross_attention_maps_to_object_mask(
@@ -125,6 +140,11 @@ def cross_attention_maps_to_object_mask(
         threshold_type="robust",
         threshold_scale=1.0,
 ):
+    if str(threshold_type).lower() == "optim":
+        attention_maps, object_maps = optim_attention_masks(cross_masks, threshold_scale, target_size)
+        if object_maps.shape[1]:
+            return object_maps.amax(dim=1)
+        return attention_maps.new_zeros((attention_maps.shape[0], target_size, target_size))
     attention_maps = fuse_cross_attention_maps(cross_masks, target_size=target_size)
     if attention_maps.shape[1] == 0:
         return torch.zeros(
