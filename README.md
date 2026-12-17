@@ -8,6 +8,31 @@
 
 See `diploma_text.pdf` for method and resuls
 
+**Object-only LTG (training only).** To keep the regular AsynDM background and
+apply one-sided patch noise to the foreground:
+
+```bash
+python asyn_finetune.py --finetune_type asyndm --use_ltg 1 --ltg_scope objects \
+  --dataset /home/ergrishina_2/Diploma/coyo_30k_bg --exp_name coyo_30k_masked_ltg_optim \
+  --finetune_mask_source attention --finetune_items_file config/prompt/coyo_30k_item.json \
+  --finetune_attn_mask_threshold_type optim --sample_attn_mask_threshold_type optim \
+  --finetune_bs 2 --finetune_grad_accumulation_steps 75 --finetune_lr 2e-6 --finetune_epochs 5
+```
+
+For stored masks, replace the attention source and markup arguments with
+`--finetune_mask_source dataset`; object-only LTG automatically loads the
+`mask` column (1 = foreground). The usual uniformly sampled AsynDM training
+step gives the original `t_bg` and `t_obj`, including schedule warmup. Let
+`T = num_train_timesteps - 1`. For each image, cap the original LTG logit-normal
+draw at `1 - t_obj/T` **before** sampling the lower half-Gaussian for its patches.
+Background keeps exactly `t_bg`; object patch timesteps are at least `t_obj`.
+With `ltg_std=0` object patches share one timestep, still subject to the random
+image-level cap. Empty masks leave the whole image unchanged.
+
+Omit `--ltg_scope objects` to keep legacy full-image LTG with `--use_ltg 1`.
+Without LTG, ordinary AsynDM training is unchanged. For multi-GPU training see
+[Long Fine-Tuning](experiments/long_finetune/README.md#launch).
+
 ### Optim Masks At Inference
 
 `optim` means `resize+robust_threshold+hysteresis+local_filter`: 16x16 attention

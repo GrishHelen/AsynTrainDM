@@ -95,6 +95,7 @@ def render_image_with_prompt(image, prompt, font, max_prompt_chars=400, max_line
 
     draw_probe = ImageDraw.Draw(Image.new("RGB", (image.width, 1)))
     lines = wrap_text(prompt, draw_probe, font, image.width - 2 * padding)
+
     if len(lines) > max_lines:
         lines = lines[:max_lines]
         lines[-1] = lines[-1].rstrip() + "..."

@@ -42,15 +42,17 @@ def parse_args():
     parser.add_argument("--resume", choices=["latest"], help="Resume the latest completed training epoch")
     for key in ("name", "output_root", "dataset", "pretrained_model", "items_file", "clip_model", "qwen_model"):
         parser.add_argument(f"--{key}")
-    parser.add_argument("--mode", choices=["sync", "asyndm", "ltg"])
+    parser.add_argument("--mode", choices=["sync", "asyndm", "ltg", "masked_ltg"])
     parser.add_argument("--mask_source", choices=["attention", "dataset"])
     parser.add_argument("--mask_type", choices=["mean", "robust", "optim"])
     parser.add_argument("--mixed_precision", choices=["no", "bf16", "fp16"])
     parser.add_argument("--metrics_device", choices=["auto", "cpu"])
     parser.add_argument("--datasets", nargs="+")
-    for key in ("epochs", "batch_size", "global_batch_size", "samples_per_prompt", "score_batch_size", "seed"):
+    for key in ("epochs", "batch_size", "global_batch_size", "samples_per_prompt", "score_batch_size",
+                "seed", "ltg_block_size"):
         parser.add_argument(f"--{key}", type=int)
-    parser.add_argument("--lr", type=float)
+    for key in ("lr", "ltg_loc", "ltg_scale", "ltg_std"):
+        parser.add_argument(f"--{key}", type=float)
     return parser.parse_args()
 
 
@@ -109,7 +111,7 @@ def main():
             pipeline.vae.eval()
             pipeline.text_encoder.eval()
             item_maps = None
-            if settings["mode"] == "asyndm" and settings["mask_source"] == "attention":
+            if settings["mode"] in ("asyndm", "masked_ltg") and settings["mask_source"] == "attention":
                 item_maps = load_attention_item_maps(config)
 
         # The pipeline keeps the bare UNet for mask probes/inference. All differentiable

@@ -190,7 +190,8 @@ def get_samples_per_prompt(config, override=None):
 
 
 @torch.no_grad()
-def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_per_prompt=None, rng_mode="legacy"):
+def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_per_prompt=None, rng_mode="legacy",
+                           samplers=None, model_info=None):
     from sampling.base import generate_dm, generate_dm_concave
     from sampling.asyn import generate_asyn
     from utils.sampling import encode_prompts_list, prepare_encoded_prompts
@@ -214,11 +215,20 @@ def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_
     eval_config.item_idx = list(config.item_idx) * count
     eval_config.item_k = list(config.item_k) * count
 
-    samplers = ["AsynDM"]
-    if config.generate_dm:
-        samplers.insert(0, "DM")
-    if config.generate_dm_concave:
-        samplers.append("dm_concave")
+    if samplers is None:
+        samplers = ["AsynDM"]
+        if config.generate_dm:
+            samplers.insert(0, "DM")
+        if config.generate_dm_concave:
+            samplers.append("dm_concave")
+    else:
+        samplers = list(samplers)
+        if not samplers or len(set(samplers)) != len(samplers) or set(samplers) - {"DM", "AsynDM", "dm_concave"}:
+            raise ValueError("Expected a nonempty selection of distinct DM/AsynDM/dm_concave samplers")
+        eval_config.generate_dm = int("DM" in samplers)
+        eval_config.generate_dm_concave = int("dm_concave" in samplers)
+        if "AsynDM" not in samplers:
+            eval_config.static_mask = 0
     output_dir = Path(img_save_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "generation.json"
@@ -232,6 +242,8 @@ def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_
                      ("num_steps", "eta", "cfg", "guidance_scale", "item_k", "finetuned_model")},
         "item_idx": list(config.item_idx), "item_k": list(config.item_k),
     }
+    if model_info is not None:
+        manifest["model_info"] = model_info
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     pipeline.unet.eval()
@@ -258,8 +270,9 @@ def generate_metric_images(config, accelerator, pipeline, img_save_dir, samples_
         if eval_config.generate_dm_concave:
             generate_dm_concave(eval_config, accelerator, pipeline, idx, prompt_embeds,
                                 str(output_dir), generators=generators["dm_concave"])
-        generate_asyn(eval_config, accelerator, pipeline, idx, prompt_embeds, cross_mask,
-                      str(output_dir), prompt=prompt, generators=generators["AsynDM"])
+        if "AsynDM" in samplers:
+            generate_asyn(eval_config, accelerator, pipeline, idx, prompt_embeds, cross_mask,
+                          str(output_dir), prompt=prompt, generators=generators["AsynDM"])
 
     manifest["complete"] = True
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

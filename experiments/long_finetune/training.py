@@ -3,7 +3,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from diffusion.asyn_ddim_with_logprob import latents_encode
-from finetuning.asyndm import build_attention_object_masks, compute_state_t
+from finetuning.asyndm import build_masked_training_timesteps
 from finetuning.utils import add_noise, generate_ltg_timesteps_tensor, generate_timesteps_tensor, predict_noise
 
 
@@ -40,14 +40,10 @@ def prepare_batch(config, mode, accelerator, pipeline, batch, epoch, item_maps):
         timesteps = generate_timesteps_tensor(pipeline, latents.shape[0], config.finetune.ts_type)
     else:
         step = int(torch.randint(pipeline.scheduler.config.num_train_timesteps, (1,)).item())
-        if config.finetune.mask_source == "attention":
-            mask = build_attention_object_masks(
-                config, accelerator, pipeline, latents, noise, prompt_embeds, batch["prompt"],
-                step, *item_maps,
-            )
-        else:
-            mask = batch["mask"].to(accelerator.device, dtype=torch.float32)
-        timesteps = compute_state_t(config, accelerator, pipeline, mask, step, epoch)
+        timesteps = build_masked_training_timesteps(
+            config, accelerator, pipeline, batch, latents, noise, prompt_embeds,
+            step, epoch, item_maps, masked_ltg=(mode == "masked_ltg"),
+        )
     return (add_noise(pipeline.scheduler, latents, noise, timesteps), timesteps, prompt_embeds,
             training_target(pipeline.scheduler, latents, noise, timesteps))
 

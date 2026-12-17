@@ -1,3 +1,4 @@
+import math
 import os
 from enum import Enum
 
@@ -39,8 +40,8 @@ def generate_timesteps_tensor(pipeline, batch_size, type: FinetuneTsType = Finet
     return tensor_t.long()
 
 
-def generate_ltg_timesteps_tensor(config, pipeline, batch_size, height=64, width=64):
-    device = pipeline.unet.device
+def generate_ltg_timesteps_tensor(config, pipeline, batch_size, height=64, width=64, *, clean_limit=None):
+    device = pipeline.unet.device if clean_limit is None else clean_limit.device
     ltg_config = config.finetune.get("ltg", {})
     loc = ltg_config.get("loc", 0.5)
     scale = ltg_config.get("scale", 1.0)
@@ -56,6 +57,8 @@ def generate_ltg_timesteps_tensor(config, pipeline, batch_size, height=64, width
     num_patches = grid_h * grid_w
 
     clean_t_max = torch.sigmoid(loc + scale * torch.randn(batch_size, device=device, dtype=torch.float32))
+    if clean_limit is not None:
+        clean_t_max = torch.minimum(clean_t_max, clean_limit)
     std_eff = torch.minimum(clean_t_max / 2, torch.full_like(clean_t_max, std))
     eps = torch.randn(batch_size, num_patches, device=device, dtype=torch.float32)
     clean_t = clean_t_max[:, None] - eps.abs() * std_eff[:, None]
@@ -69,6 +72,20 @@ def generate_ltg_timesteps_tensor(config, pipeline, batch_size, height=64, width
     num_train_timesteps = pipeline.scheduler.config.num_train_timesteps
     tensor_t = ((1 - clean_t) * (num_train_timesteps - 1)).round().long()
     return torch.clamp(tensor_t, min=0, max=num_train_timesteps - 1)
+
+
+def generate_masked_ltg_timesteps_tensor(config, pipeline, base_timesteps, object_mask):
+    """Apply LTG only to foreground, never making it cleaner than its AsynDM timestep."""
+    if base_timesteps.ndim != 3 or base_timesteps.shape != object_mask.shape:
+        raise ValueError("base_timesteps and object_mask must have the same [B, H, W] shape")
+    foreground = object_mask > 0.5
+    # AsynDM uses one object schedule per image (the union of the object masks).
+    object_t = base_timesteps.masked_fill(~foreground, 0).amax(dim=(1, 2))
+    last_t = pipeline.scheduler.config.num_train_timesteps - 1
+    clean_limit = 1 - object_t.float() / max(last_t, 1)
+    ltg = generate_ltg_timesteps_tensor(config, pipeline, *base_timesteps.shape, clean_limit=clean_limit)
+    # Apply the mask at latent resolution, even when an LTG block straddles its edge.
+    return torch.where(foreground, ltg, base_timesteps)
 
 
 def add_noise(scheduler, original_samples, noise, timesteps):

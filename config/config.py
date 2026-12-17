@@ -133,6 +133,7 @@ def get_default_config():
     finetune.item_k = 0.7
 
     finetune.ltg = ml_collections.ConfigDict()
+    finetune.ltg.scope = "all"  # all (legacy LTG) / objects (AsynDM foreground only)
     finetune.ltg.loc = 0.5
     finetune.ltg.scale = 1.0
     finetune.ltg.std = 0.6
@@ -229,6 +230,8 @@ def get_config():
     parser.add_argument("--finetune_ts_type", type=str, default=None)
     parser.add_argument("--finetune_use_mask", type=int, default=0)
     parser.add_argument("--finetune_use_ltg", "--use_ltg", type=int, default=0)
+    parser.add_argument("--finetune_ltg_scope", "--ltg_scope", choices=["all", "objects"], default="all",
+                        help="Apply LTG everywhere (default) or only to AsynDM object masks")
     parser.add_argument("--finetune_mask_source", type=str, default="dataset")
     parser.add_argument("--finetune_items_file", "--finetune_item_idx_file", type=str, default="")
     parser.add_argument(
@@ -331,6 +334,7 @@ def get_config():
     config.finetune.item_idx_file = args.finetune_items_file
     config.finetune.attn_mask_threshold_type = args.finetune_attn_mask_threshold_type
     config.finetune.attn_mask_used_layer_size = args.finetune_attn_mask_used_layer_size
+    config.finetune.ltg.scope = args.finetune_ltg_scope
     config.finetune.ltg.loc = args.finetune_ltg_loc
     config.finetune.ltg.scale = args.finetune_ltg_scale
     config.finetune.ltg.std = args.finetune_ltg_std
@@ -339,6 +343,10 @@ def get_config():
         config.finetune.type = FinetuneType.Asyn
     elif args.finetune_type == 'asyndm':
         config.finetune.type = FinetuneType.AsynDM
+    if config.finetune.ltg.scope == "objects":
+        if not config.finetune.use_ltg or config.finetune.type != FinetuneType.AsynDM:
+            parser.error("--ltg_scope objects requires --use_ltg 1 --finetune_type asyndm")
+        config.finetune.use_masks = config.finetune.mask_source == "dataset"
     config.finetune.item_k = args.finetune_item_k
     
     config.finetune.schedule_warmup.n_epochs = args.finetune_warmup_epochs

@@ -44,9 +44,22 @@ python -m experiments.long_finetune.run \
   --name coyo_30k_asyndm_optim_single_gpu
 ```
 
-Use `--mode ltg` for the existing LTG timestep generator. Its loc/scale/std/block
-size are set by `ltg_*` in JSON. For dataset masks use `--mode asyndm
---mask_source dataset` and a dataset containing the `mask` column.
+Use `--mode ltg` for the existing full-image LTG generator (no masks).
+The [masked LTG preset](configs/masked_ltg.json) restricts the sampler to AsynDM foreground:
+
+```bash
+accelerate launch --multi_gpu --num_processes 3 \
+  -m experiments.long_finetune.run \
+  --config experiments/long_finetune/configs/masked_ltg.json
+```
+
+It keeps the baseline's online `optim` masks and writes to a separate run directory. For stored masks, pass
+`--mask_source dataset` and a dataset with a `mask` column. Background timesteps
+are taken from the unmodified AsynDM schedule. Foreground cleanliness cannot
+exceed either the per-image LTG draw or the scheduled object's cleanliness;
+LTG never moves a patch to the cleaner side of its object timestep. Inference
+is unchanged. Both LTG modes accept `ltg_loc`, `ltg_scale`, `ltg_std` and
+`ltg_block_size` in JSON or as CLI flags.
 `--epochs`, `--lr`, `--samples_per_prompt`, `--datasets` and `--output_root` can
 also override the JSON. No original training CLI behavior is changed.
 

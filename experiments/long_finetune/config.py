@@ -64,7 +64,7 @@ def load_settings(path, overrides=None):
     if settings["ltg_scale"] < 0 or settings["ltg_std"] < 0 or 64 % settings["ltg_block_size"]:
         raise ValueError("Invalid LTG parameters")
     for key, choices in {
-        "mode": ("sync", "asyndm", "ltg"), "mixed_precision": ("no", "fp16", "bf16"),
+        "mode": ("sync", "asyndm", "ltg", "masked_ltg"), "mixed_precision": ("no", "fp16", "bf16"),
         "mask_source": ("attention", "dataset"), "mask_type": ("mean", "robust", "optim"),
         "metrics_device": ("auto", "cpu"),
     }.items():
@@ -102,11 +102,13 @@ def pipeline_config(settings, world_size):
     ft.grad_accumulation_steps = accumulation_steps(settings["global_batch_size"], ft.batch_size, world_size)
     ft.lr = settings["lr"]
     ft.lora_rank, ft.lora_alpha = settings["lora_rank"], settings["lora_alpha"]
-    ft.type = FinetuneType.AsynDM if settings["mode"] == "asyndm" else FinetuneType.Asyn
+    uses_object_masks = settings["mode"] in ("asyndm", "masked_ltg")
+    ft.type = FinetuneType.AsynDM if uses_object_masks else FinetuneType.Asyn
     ft.ts_type = FinetuneTsType.CONST
-    ft.use_ltg = settings["mode"] == "ltg"
+    ft.use_ltg = settings["mode"] in ("ltg", "masked_ltg")
+    ft.ltg.scope = "objects" if settings["mode"] == "masked_ltg" else "all"
     ft.mask_source = settings["mask_source"]
-    ft.use_masks = settings["mode"] == "asyndm" and ft.mask_source == "dataset"
+    ft.use_masks = uses_object_masks and ft.mask_source == "dataset"
     ft.item_idx_file = settings["items_file"]
     ft.attn_mask_threshold_type = settings["mask_type"]
     ft.item_k = settings["item_k"]

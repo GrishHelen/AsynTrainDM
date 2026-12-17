@@ -14,7 +14,9 @@ from diffusion.asyn_ddim_with_logprob import latents_encode
 from finetuning.attention_masks import cross_attention_maps_to_object_mask
 from finetuning.eval import val_epoch
 from finetuning.metrics import evaluate_epoch_metrics
-from finetuning.utils import add_noise, generate_ltg_timesteps_tensor, predict_noise
+from finetuning.utils import (
+    add_noise, generate_ltg_timesteps_tensor, generate_masked_ltg_timesteps_tensor, predict_noise,
+)
 from model.unet_2d_condition import unet_asyn_forward
 from sampling.utils import func_prev_linear, func_prev_binary, item_word_indices_to_token_groups
 
@@ -190,16 +192,35 @@ def build_attention_object_masks(
     return torch.stack(masks, dim=0)
 
 
+def build_masked_training_timesteps(config, accelerator, pipeline, batch, latents, noise,
+                                    prompt_embeds, step, epoch, item_maps, *, masked_ltg):
+    if config.finetune.get("mask_source", "dataset") == "attention":
+        if "prompt" not in batch or item_maps is None:
+            raise ValueError("Attention masks require raw prompts and prompt-to-object token markup")
+        prompts = batch["prompt"]
+        mask = build_attention_object_masks(
+            config, accelerator, pipeline, latents, noise, prompt_embeds,
+            [prompts] if isinstance(prompts, str) else prompts, step, *item_maps,
+        )
+    else:
+        if "mask" not in batch:
+            raise ValueError("Dataset masks require a dataset with a 'mask' column and finetune.use_masks=True")
+        mask = torch.as_tensor(batch["mask"], dtype=torch.float32, device=accelerator.device)
+    state_t = compute_state_t(config, accelerator, pipeline, mask, step, epoch)
+    if masked_ltg:
+        return generate_masked_ltg_timesteps_tensor(config, pipeline, state_t, mask)
+    return state_t
+
+
 def train_epoch_asyndm(config, accelerator, pipeline, dataloader, optimizer, epoch):
     autocast = accelerator.autocast
     params_to_optimize = list(filter(lambda p: p.requires_grad, pipeline.unet.parameters()))
     pipeline.unet.train()
     state_stat = [1e7,-1e7,0, 0] # min, max, sum, cnt  
     mask_source = config.finetune.get("mask_source", "dataset")
-    if mask_source == "attention" and not config.finetune.get("use_ltg", False):
-        item_idx_by_prompt, item_k_by_prompt = load_attention_item_maps(config)
-    else:
-        item_idx_by_prompt, item_k_by_prompt = None, None
+    use_ltg = config.finetune.get("use_ltg", False)
+    global_ltg = use_ltg and config.finetune.get("ltg", {}).get("scope", "all") == "all"
+    item_maps = load_attention_item_maps(config) if mask_source == "attention" and not global_ltg else None
 
     for i, batch in enumerate(dataloader):
         if i == config.finetune.max_batches:
@@ -213,40 +234,14 @@ def train_epoch_asyndm(config, accelerator, pipeline, dataloader, optimizer, epo
                     prompt_embeds = batch["prompt_embeds"].to(accelerator.device)
                     noise = torch.randn_like(latents, device=accelerator.device)
 
-                    if config.finetune.get("use_ltg", False):
+                    if global_ltg:
                         state_t = generate_ltg_timesteps_tensor(config, pipeline, batch_size=latents.shape[0])
                     else:
                         step = np.random.randint(0, pipeline.scheduler.config.num_train_timesteps)
-                        if mask_source == "attention":
-                            if "prompt" not in batch:
-                                raise ValueError("Attention masks require raw prompts in the dataloader batch")
-                            prompts = batch["prompt"]
-                            if isinstance(prompts, str):
-                                prompts = [prompts]
-                            cross_mask = build_attention_object_masks(
-                                config,
-                                accelerator,
-                                pipeline,
-                                latents,
-                                noise,
-                                prompt_embeds,
-                                prompts,
-                                step,
-                                item_idx_by_prompt,
-                                item_k_by_prompt,
-                            )
-                        else:
-                            if "mask" not in batch:
-                                raise ValueError(
-                                    "finetune_mask_source='dataset' requires --finetune_use_mask 1 "
-                                    "and a dataset with a 'mask' column"
-                                )
-                            cross_mask = torch.as_tensor(
-                                batch['mask'],
-                                dtype=torch.float32,
-                                device=accelerator.device,
-                            )
-                        state_t = compute_state_t(config, accelerator, pipeline, cross_mask, step, epoch)
+                        state_t = build_masked_training_timesteps(
+                            config, accelerator, pipeline, batch, latents, noise, prompt_embeds,
+                            step, epoch, item_maps, masked_ltg=use_ltg,
+                        )
                     state_stat = [min(state_stat[0], torch.min(state_t)), 
                                   max(state_stat[1], torch.max(state_t)),
                                   state_stat[2] + torch.sum(state_t),
